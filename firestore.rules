@@ -315,9 +315,9 @@ service cloud.firestore {
     // 7. Public Engineer Profiles (PII-free)
     match /publicProfiles/{userId} {
       allow get: if isValidId(userId) && (
-        existing().isPublic == true ||
         isOwner(userId) ||
-        isAdmin()
+        isAdmin() ||
+        (resource != null && existing().isPublic == true)
       );
       allow list: if resource.data.isPublic == true || (isSignedIn() && resource.data.uid == request.auth.uid) || isAdmin();
       allow create: if isValidId(userId)
@@ -349,9 +349,12 @@ service cloud.firestore {
     // 8. Projects collection & nested Version History
     match /projects/{projectId} {
       allow get: if isValidId(projectId) && (
-        (isSignedIn() && existing().ownerId == request.auth.uid) ||
-        existing().isPublic == true ||
-        isAdmin()
+        isAdmin() ||
+        (resource == null && isSignedIn()) ||
+        (resource != null && (
+          (isSignedIn() && existing().ownerId == request.auth.uid) ||
+          existing().isPublic == true
+        ))
       );
       allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(projectId)
@@ -397,10 +400,12 @@ service cloud.firestore {
     // 9. WindsCircuit Community Published Projects (Profile Completion Gate Enforced)
     match /publishedProjects/{projectId} {
       allow get: if isValidId(projectId) && (
-        existing().visibility == 'public' ||
-        existing().visibility == 'unlisted' ||
-        (isSignedIn() && existing().ownerId == request.auth.uid) ||
-        isAdmin()
+        isAdmin() ||
+        (resource != null && (
+          existing().visibility == 'public' ||
+          existing().visibility == 'unlisted' ||
+          (isSignedIn() && existing().ownerId == request.auth.uid)
+        ))
       );
       allow list: if resource.data.visibility == 'public'
         || (isSignedIn() && resource.data.ownerId == request.auth.uid)
@@ -446,9 +451,9 @@ service cloud.firestore {
 
       match /comments/{commentId} {
         allow get: if isValidId(projectId) && isValidId(commentId) && (
+          isAdmin() ||
           get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.visibility in ['public', 'unlisted'] ||
-          (isSignedIn() && get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.ownerId == request.auth.uid) ||
-          isAdmin()
+          (isSignedIn() && get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.ownerId == request.auth.uid)
         );
         allow list: if isValidId(projectId) && (
           resource.data.projectId == projectId && (
@@ -486,9 +491,10 @@ service cloud.firestore {
     // 10. Creator Follows
     match /follows/{followId} {
       allow get: if isValidId(followId) && isSignedIn() && (
+        isAdmin() ||
+        resource == null ||
         existing().followerUid == request.auth.uid ||
-        existing().targetUid == request.auth.uid ||
-        isAdmin()
+        existing().targetUid == request.auth.uid
       );
       allow list: if isSignedIn() && (
         resource.data.followerUid == request.auth.uid ||
@@ -506,7 +512,7 @@ service cloud.firestore {
 
     // 11. Moderation Reports
     match /reports/{reportId} {
-      allow get: if isValidId(reportId) && isSignedIn() && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow get: if isValidId(reportId) && isSignedIn() && (isAdmin() || (resource != null && existing().reporterUid == request.auth.uid));
       allow list: if isSignedIn() && (resource.data.reporterUid == request.auth.uid || isAdmin());
       allow create: if isValidId(reportId)
         && isVerified()
@@ -526,7 +532,7 @@ service cloud.firestore {
 
     // 12. Simulations history collection
     match /simulations/{runId} {
-      allow get: if isValidId(runId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(runId) && isSignedIn() && (isAdmin() || (resource != null && existing().ownerId == request.auth.uid));
       allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(runId)
         && isVerified()
@@ -539,7 +545,7 @@ service cloud.firestore {
 
     // 13. Error Logs collection
     match /errorLogs/{errorId} {
-      allow get: if isValidId(errorId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow get: if isValidId(errorId) && isSignedIn() && (isAdmin() || (resource != null && existing().ownerId == request.auth.uid));
       allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
       allow create: if isValidId(errorId)
         && isVerified()

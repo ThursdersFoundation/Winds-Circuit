@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
   auth,
@@ -8,6 +8,7 @@ import {
   query,
   where,
   limit,
+  getDoc,
   getDocs,
   getDocFromServer,
   setDoc,
@@ -15,6 +16,9 @@ import {
   deleteDoc,
   serverTimestamp,
   signInWithGoogle,
+  signInWithGoogleRedirect,
+  consumeGoogleRedirectResult,
+  fetchAuthDomainDiagnostic,
   signOutUser,
   testFirestoreConnection,
   handleFirestoreError,
@@ -41,6 +45,18 @@ import {
   type UserProfileRecord,
 } from '../data/catalog';
 import { DEFAULT_UNIVERSE_WORKSPACES, type WorkspaceState3D } from '../engines/universeGraph';
+import {
+  buildSafeUserSyncPatch,
+  buildUserProfileDocPayload,
+  extractIsoTimestamp,
+  mergeUserProjectsOnAuthChange,
+  normalizeAndValidateProfileInput,
+  resetPrivateProjectsOnSignOut,
+  resolveUserProjectDocId,
+  sanitizePhotoUrl,
+} from '../engines/authSync';
+
+const STARTER_PROJECT_IDS = new Set(STARTER_PROJECTS.map((p) => p.id));
 
 export type NavSection =
   | 'home'
@@ -93,7 +109,17 @@ interface WorkspaceContextValue {
   user: User | null;
   authReady: boolean;
   firestoreConnected: boolean;
+  accountSyncStatus: 'idle' | 'syncing' | 'synced' | 'error';
+  accountSyncMessage: string | null;
+  domainAuthDiagnostic: {
+    checked: boolean;
+    authorized: boolean;
+    authorizedDomains: string[];
+  } | null;
   signIn: () => Promise<void>;
+  signInWithRedirectFallback: () => Promise<void>;
+  refreshAuthSession: () => Promise<void>;
+  resyncAccountData: () => Promise<void>;
   signInWithEmail: (email: string, password: string) => Promise<void>;
   registerWithEmail: (email: string, password: string, displayName: string) => Promise<void>;
   resendVerificationEmail: () => Promise<void>;
@@ -245,13 +271,24 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
   );
   const [saveStatus, setSaveStatus] = useState<'saved' | 'saving' | 'error'>('saved');
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [accountSyncStatus, setAccountSyncStatus] = useState<'idle' | 'syncing' | 'synced' | 'error'>('idle');
+  const [accountSyncMessage, setAccountSyncMessage] = useState<string | null>(null);
+  const [domainAuthDiagnostic, setDomainAuthDiagnostic] = useState<{
+    checked: boolean;
+    authorized: boolean;
+    authorizedDomains: string[];
+  } | null>(null);
   const [serverProviders, setServerProviders] = useState<ServerProviderStatus>({
     telegram: false,
     whatsapp: false,
     sms: false,
   });
 
+  const previousUidRef = useRef<string | null>(null);
+  const themeRef = useRef(theme);
+
   useEffect(() => {
+    themeRef.current = theme;
     const root = document.documentElement;
     if (theme === 'dark') {
       root.classList.add('dark');
@@ -329,207 +366,255 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
     void testFirestoreConnection().then(setFirestoreConnected);
     void refreshServerHealth();
     void fetchCommunityFeed();
+    void fetchAuthDomainDiagnostic(window.location.hostname).then(setDomainAuthDiagnostic);
   }, [refreshServerHealth, fetchCommunityFeed]);
 
+  const clearPrivateSessionState = useCallback(() => {
+    setUserProfile(null);
+    setSavedProjectIds([]);
+    setLikedProjectIds([]);
+    setFollowingUids([]);
+    setFollowerUids([]);
+    localStorage.removeItem(LOCAL_PROFILE_KEY);
+    localStorage.removeItem(LOCAL_SAVED_KEY);
+    localStorage.removeItem(LOCAL_LIKED_KEY);
+    localStorage.removeItem(LOCAL_FOLLOWING_KEY);
+    setProjects((prev) => {
+      const next = resetPrivateProjectsOnSignOut(prev, STARTER_PROJECTS);
+      localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(next));
+      return next;
+    });
+  }, []);
+
   const syncUserAndCloudData = useCallback(
-    async (firebaseUser: User) => {
+    async (firebaseUser: User, prevUid: string | null) => {
+      setAccountSyncStatus('syncing');
+      setAccountSyncMessage(null);
+      let hadSyncWarning = false;
+
+      // 1. Ensure private /users/{uid} record exists cleanly without ever overwriting role/createdAt
+      const userRef = doc(db, 'users', firebaseUser.uid);
+      let userPrivateData: Record<string, unknown> | null = null;
       try {
-        const userRef = doc(db, 'users', firebaseUser.uid);
-        let userPrivateData: Record<string, unknown> | null = null;
-        try {
-          const existingSnap = await getDocFromServer(userRef);
-          if (!existingSnap.exists() && firebaseUser.emailVerified) {
-            await setDoc(userRef, {
+        const existingSnap = await getDoc(userRef);
+        if (!existingSnap.exists() && firebaseUser.emailVerified) {
+          const initialPayload = buildUserProfileDocPayload(
+            {
               uid: firebaseUser.uid,
-              email: firebaseUser.email || 'engineer@windscircuit.app',
-              displayName: firebaseUser.displayName || 'WindsCircuit Engineer',
-              photoURL: firebaseUser.photoURL || '',
-              role: 'engineer',
-              theme,
-              defaultModule: 'dashboard',
-              autoSaveIntervalSec: 30,
-              profileCompleted: false,
-              isProfilePublic: true,
-              showSavedProjects: false,
-              createdAt: serverTimestamp(),
+              email: firebaseUser.email,
+              displayName: firebaseUser.displayName,
+              photoURL: firebaseUser.photoURL,
+              emailVerified: firebaseUser.emailVerified,
+            },
+            themeRef.current,
+          );
+          await setDoc(userRef, {
+            ...initialPayload,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+          userPrivateData = initialPayload;
+        } else if (existingSnap.exists()) {
+          userPrivateData = existingSnap.data();
+          if (userPrivateData.theme === 'light' || userPrivateData.theme === 'dark') {
+            setTheme(userPrivateData.theme);
+          }
+          const safePatch = buildSafeUserSyncPatch(userPrivateData, {
+            uid: firebaseUser.uid,
+            email: firebaseUser.email,
+            displayName: firebaseUser.displayName,
+            photoURL: firebaseUser.photoURL,
+            emailVerified: firebaseUser.emailVerified,
+          });
+          if (safePatch && firebaseUser.emailVerified) {
+            await updateDoc(userRef, {
+              ...safePatch,
               updatedAt: serverTimestamp(),
-            });
-          } else if (existingSnap.exists()) {
-            userPrivateData = existingSnap.data();
+            }).catch(() => undefined);
           }
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `users/${firebaseUser.uid}`);
         }
+      } catch (err) {
+        hadSyncWarning = true;
+        console.warn('Private user doc sync notice (non-fatal):', err);
+      }
 
-        // Load public profile
-        try {
-          const pubRef = doc(db, 'publicProfiles', firebaseUser.uid);
-          const pubSnap = await getDocFromServer(pubRef);
-          if (pubSnap.exists()) {
-            const d = pubSnap.data();
-            const hydrated: UserProfileRecord = {
-              uid: String(d.uid),
-              username: String(d.username || ''),
-              displayName: String(d.displayName || firebaseUser.displayName || 'Engineer'),
-              photoURL: String(d.photoURL || firebaseUser.photoURL || ''),
-              bio: String(d.bio || ''),
-              location: String(d.location || ''),
-              skills: Array.isArray(d.skills) ? d.skills.map(String) : [],
-              engineeringInterests: Array.isArray(d.engineeringInterests)
-                ? d.engineeringInterests.map(String)
-                : [],
-              website: String(d.website || ''),
-              githubUrl: String(d.githubUrl || ''),
-              linkedinUrl: String(d.linkedinUrl || ''),
-              isPublic: Boolean(d.isPublic ?? true),
-              showSavedProjects: Boolean(userPrivateData?.showSavedProjects ?? false),
-              profileCompleted: Boolean(d.profileCompleted),
-              joinedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            };
-            setUserProfile(hydrated);
-            localStorage.setItem(LOCAL_PROFILE_KEY, JSON.stringify(hydrated));
-          } else {
-            const draftProfile: UserProfileRecord = {
-              uid: firebaseUser.uid,
-              username: '',
-              displayName: firebaseUser.displayName || '',
-              photoURL: firebaseUser.photoURL || '',
-              bio: '',
-              location: '',
-              skills: [],
-              engineeringInterests: [],
-              website: '',
-              githubUrl: '',
-              linkedinUrl: '',
-              isPublic: true,
-              showSavedProjects: false,
-              profileCompleted: false,
-              joinedAt: new Date().toISOString(),
-              updatedAt: new Date().toISOString(),
-            };
-            setUserProfile((prev) => (prev?.uid === firebaseUser.uid ? prev : draftProfile));
-          }
-        } catch {
-          // Keep existing local draft profile
+      // 2. Hydrate public profile (/publicProfiles/{uid}) cleanly preserving existing data
+      try {
+        const pubRef = doc(db, 'publicProfiles', firebaseUser.uid);
+        const pubSnap = await getDoc(pubRef);
+        if (pubSnap.exists()) {
+          const d = pubSnap.data();
+          const hydrated: UserProfileRecord = {
+            uid: String(d.uid || firebaseUser.uid),
+            username: String(d.username || ''),
+            displayName: String(d.displayName || firebaseUser.displayName || 'Engineer'),
+            photoURL: String(d.photoURL || sanitizePhotoUrl(firebaseUser.photoURL, 512)),
+            bio: String(d.bio || ''),
+            location: String(d.location || ''),
+            skills: Array.isArray(d.skills) ? d.skills.map(String) : [],
+            engineeringInterests: Array.isArray(d.engineeringInterests)
+              ? d.engineeringInterests.map(String)
+              : [],
+            website: String(d.website || ''),
+            githubUrl: String(d.githubUrl || ''),
+            linkedinUrl: String(d.linkedinUrl || ''),
+            isPublic: Boolean(d.isPublic ?? true),
+            showSavedProjects: Boolean(userPrivateData?.showSavedProjects ?? false),
+            profileCompleted: Boolean(d.profileCompleted),
+            joinedAt: extractIsoTimestamp(d.joinedAt),
+            updatedAt: extractIsoTimestamp(d.updatedAt),
+          };
+          setUserProfile(hydrated);
+          localStorage.setItem(LOCAL_PROFILE_KEY, JSON.stringify(hydrated));
+        } else {
+          const draftProfile: UserProfileRecord = {
+            uid: firebaseUser.uid,
+            username: typeof userPrivateData?.username === 'string' ? userPrivateData.username : '',
+            displayName:
+              (typeof userPrivateData?.displayName === 'string' && userPrivateData.displayName) ||
+              firebaseUser.displayName ||
+              '',
+            photoURL: sanitizePhotoUrl(firebaseUser.photoURL, 512),
+            bio: '',
+            location: '',
+            skills: [],
+            engineeringInterests: [],
+            website: '',
+            githubUrl: '',
+            linkedinUrl: '',
+            isPublic: Boolean(userPrivateData?.isProfilePublic ?? true),
+            showSavedProjects: Boolean(userPrivateData?.showSavedProjects ?? false),
+            profileCompleted: false,
+            joinedAt: extractIsoTimestamp(userPrivateData?.createdAt),
+            updatedAt: new Date().toISOString(),
+          };
+          setUserProfile((prev) => (prev?.uid === firebaseUser.uid ? prev : draftProfile));
         }
+      } catch (err) {
+        hadSyncWarning = true;
+        console.warn('Public profile sync notice:', err);
+      }
 
-        // Load user projects
+      // 3. Load user-owned cloud projects and safely merge without leaking previous accounts
+      try {
         const projQ = query(
           collection(db, 'projects'),
           where('ownerId', '==', firebaseUser.uid),
           limit(50),
         );
         const projSnap = await getDocs(projQ);
-        if (!projSnap.empty) {
-          const cloudProjects: EngineeringProjectRecord[] = projSnap.docs.map((d) => {
+        const cloudProjects: EngineeringProjectRecord[] = projSnap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: String(data.id),
+            name: String(data.name),
+            moduleType: data.moduleType as ModuleType,
+            description: String(data.description || ''),
+            version: Number(data.version || 1),
+            updatedAt: extractIsoTimestamp(data.updatedAt),
+            storageSource: 'cloud',
+            payload: (data.payload as Record<string, unknown>) || {},
+          };
+        });
+        setProjects((prev) => {
+          const merged = mergeUserProjectsOnAuthChange(
+            cloudProjects,
+            prev,
+            firebaseUser.uid,
+            prevUid,
+            STARTER_PROJECTS,
+          );
+          localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(merged));
+          return merged;
+        });
+      } catch (err) {
+        hadSyncWarning = true;
+        console.warn('Projects sync notice:', err);
+      }
+
+      // 4. Load user own published projects (including unlisted & private)
+      try {
+        const myPubQ = query(
+          collection(db, 'publishedProjects'),
+          where('ownerId', '==', firebaseUser.uid),
+          limit(40),
+        );
+        const myPubSnap = await getDocs(myPubQ);
+        if (!myPubSnap.empty) {
+          const myPubs: PublishedProjectRecord[] = myPubSnap.docs.map((d) => {
             const data = d.data();
             return {
               id: String(data.id),
-              name: String(data.name),
+              sourceProjectId: data.sourceProjectId ? String(data.sourceProjectId) : undefined,
+              ownerId: String(data.ownerId),
+              authorUsername: String(data.authorUsername),
+              authorDisplayName: String(data.authorDisplayName),
+              authorPhotoUrl: data.authorPhotoUrl ? String(data.authorPhotoUrl) : undefined,
+              title: String(data.title),
+              summary: String(data.summary),
+              instructions: String(data.instructions || ''),
+              category: data.category as CommunityCategory,
+              difficulty: (data.difficulty as PublishedProjectRecord['difficulty']) || 'Intermediate',
+              visibility: (data.visibility as PublishedProjectRecord['visibility']) || 'public',
+              tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
               moduleType: data.moduleType as ModuleType,
-              description: String(data.description || ''),
-              version: Number(data.version || 1),
-              updatedAt: new Date().toISOString(),
-              storageSource: 'cloud',
               payload: (data.payload as Record<string, unknown>) || {},
+              likesCount: Number(data.likesCount || 0),
+              bookmarksCount: Number(data.bookmarksCount || 0),
+              commentsCount: Number(data.commentsCount || 0),
+              createdAt: extractIsoTimestamp(data.createdAt),
+              updatedAt: extractIsoTimestamp(data.updatedAt),
             };
           });
-          setProjects((prev) => {
-            const cloudIds = new Set(cloudProjects.map((p) => p.id));
-            const merged = [...cloudProjects, ...prev.filter((p) => !cloudIds.has(p.id))];
-            localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(merged));
-            return merged;
+          setPublishedProjects((prev) => {
+            const ids = new Set(myPubs.map((p) => p.id));
+            return [...myPubs, ...prev.filter((p) => !ids.has(p.id))];
           });
         }
+      } catch {
+        // Non-fatal
+      }
 
-        // Load user own published projects (including unlisted & private)
-        try {
-          const myPubQ = query(
-            collection(db, 'publishedProjects'),
-            where('ownerId', '==', firebaseUser.uid),
-            limit(40),
-          );
-          const myPubSnap = await getDocs(myPubQ);
-          if (!myPubSnap.empty) {
-            const myPubs: PublishedProjectRecord[] = myPubSnap.docs.map((d) => {
-              const data = d.data();
-              return {
-                id: String(data.id),
-                sourceProjectId: data.sourceProjectId ? String(data.sourceProjectId) : undefined,
-                ownerId: String(data.ownerId),
-                authorUsername: String(data.authorUsername),
-                authorDisplayName: String(data.authorDisplayName),
-                authorPhotoUrl: data.authorPhotoUrl ? String(data.authorPhotoUrl) : undefined,
-                title: String(data.title),
-                summary: String(data.summary),
-                instructions: String(data.instructions || ''),
-                category: data.category as CommunityCategory,
-                difficulty: (data.difficulty as PublishedProjectRecord['difficulty']) || 'Intermediate',
-                visibility: (data.visibility as PublishedProjectRecord['visibility']) || 'public',
-                tags: Array.isArray(data.tags) ? data.tags.map(String) : [],
-                moduleType: data.moduleType as ModuleType,
-                payload: (data.payload as Record<string, unknown>) || {},
-                likesCount: Number(data.likesCount || 0),
-                bookmarksCount: Number(data.bookmarksCount || 0),
-                commentsCount: Number(data.commentsCount || 0),
-                createdAt: new Date().toISOString(),
-                updatedAt: new Date().toISOString(),
-              };
-            });
-            setPublishedProjects((prev) => {
-              const ids = new Set(myPubs.map((p) => p.id));
-              return [...myPubs, ...prev.filter((p) => !ids.has(p.id))];
-            });
-          }
-        } catch {
-          // Non-fatal
-        }
+      // 5. Load user bookmarks
+      try {
+        const bmQ = query(
+          collection(db, 'users', firebaseUser.uid, 'bookmarks'),
+          where('uid', '==', firebaseUser.uid),
+          limit(100),
+        );
+        const bmSnap = await getDocs(bmQ);
+        const ids = bmSnap.docs.map((d) => String(d.data().projectId));
+        setSavedProjectIds(ids);
+        localStorage.setItem(LOCAL_SAVED_KEY, JSON.stringify(ids));
+      } catch {
+        // Non-fatal
+      }
 
-        // Load user bookmarks
-        try {
-          const bmQ = query(
-            collection(db, 'users', firebaseUser.uid, 'bookmarks'),
-            where('uid', '==', firebaseUser.uid),
-            limit(100),
-          );
-          const bmSnap = await getDocs(bmQ);
-          if (!bmSnap.empty) {
-            const ids = bmSnap.docs.map((d) => String(d.data().projectId));
-            setSavedProjectIds(ids);
-            localStorage.setItem(LOCAL_SAVED_KEY, JSON.stringify(ids));
-          }
-        } catch {
-          // Non-fatal
-        }
+      // 6. Load following & followers
+      try {
+        const flwQ = query(
+          collection(db, 'follows'),
+          where('followerUid', '==', firebaseUser.uid),
+          limit(100),
+        );
+        const flwSnap = await getDocs(flwQ);
+        const followingIds = flwSnap.docs.map((d) => String(d.data().targetUid));
+        setFollowingUids(followingIds);
+        localStorage.setItem(LOCAL_FOLLOWING_KEY, JSON.stringify(followingIds));
 
-        // Load following & followers
-        try {
-          const flwQ = query(
-            collection(db, 'follows'),
-            where('followerUid', '==', firebaseUser.uid),
-            limit(100),
-          );
-          const flwSnap = await getDocs(flwQ);
-          if (!flwSnap.empty) {
-            const ids = flwSnap.docs.map((d) => String(d.data().targetUid));
-            setFollowingUids(ids);
-            localStorage.setItem(LOCAL_FOLLOWING_KEY, JSON.stringify(ids));
-          }
+        const flwrQ = query(
+          collection(db, 'follows'),
+          where('targetUid', '==', firebaseUser.uid),
+          limit(100),
+        );
+        const flwrSnap = await getDocs(flwrQ);
+        setFollowerUids(flwrSnap.docs.map((d) => String(d.data().followerUid)));
+      } catch {
+        // Non-fatal
+      }
 
-          const flwrQ = query(
-            collection(db, 'follows'),
-            where('targetUid', '==', firebaseUser.uid),
-            limit(100),
-          );
-          const flwrSnap = await getDocs(flwrQ);
-          if (!flwrSnap.empty) {
-            setFollowerUids(flwrSnap.docs.map((d) => String(d.data().followerUid)));
-          }
-        } catch {
-          // Non-fatal
-        }
-
+      // 7. Load error logs
+      try {
         const errQ = query(
           collection(db, 'errorLogs'),
           where('ownerId', '==', firebaseUser.uid),
@@ -548,7 +633,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
               message: String(data.message),
               status: (data.status as ErrorLogRecord['status']) || 'open',
               notified: Boolean(data.notified),
-              createdAt: new Date().toISOString(),
+              createdAt: extractIsoTimestamp(data.createdAt),
             };
           });
           setErrorLogs((prev) => {
@@ -558,27 +643,71 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
             return merged;
           });
         }
-      } catch (err) {
-        console.error('Cloud workspace sync notice:', err);
+      } catch {
+        // Non-fatal
+      }
+
+      if (hadSyncWarning) {
+        setAccountSyncStatus('error');
+        setAccountSyncMessage(
+          'Sebagian data cloud gagal disinkronkan sementara. Data lokal Anda tetap aman dan bisa disinkronkan ulang.',
+        );
+      } else {
+        setAccountSyncStatus('synced');
+        setAccountSyncMessage(null);
       }
     },
-    [theme],
+    [],
   );
 
   useEffect(() => {
+    void consumeGoogleRedirectResult();
     const unsub = onAuthStateChanged(auth, (u) => {
+      const prevUid = previousUidRef.current;
       setUser(u);
       setAuthReady(true);
-      if (u) {
-        void syncUserAndCloudData(u);
+
+      if (!u) {
+        previousUidRef.current = null;
+        setAccountSyncStatus('idle');
+        setAccountSyncMessage(null);
+        // Ensure signed-out visitors never retain private profile state from a prior account
+        clearPrivateSessionState();
+        return;
       }
+
+      if (prevUid && prevUid !== u.uid) {
+        // Switching accounts: clear prior account's private React/local state before hydrating new user
+        clearPrivateSessionState();
+      }
+      previousUidRef.current = u.uid;
+      void syncUserAndCloudData(u, prevUid);
     });
     return unsub;
-  }, [syncUserAndCloudData]);
+  }, [clearPrivateSessionState, syncUserAndCloudData]);
 
   const signIn = useCallback(async () => {
     await signInWithGoogle();
   }, []);
+
+  const signInWithRedirectFallback = useCallback(async () => {
+    await signInWithGoogleRedirect();
+  }, []);
+
+  const refreshAuthSession = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await auth.currentUser.reload();
+    const refreshed = auth.currentUser;
+    setUser(refreshed ? ({ ...refreshed } as User) : null);
+    if (refreshed) {
+      await syncUserAndCloudData(refreshed, previousUidRef.current);
+    }
+  }, [syncUserAndCloudData]);
+
+  const resyncAccountData = useCallback(async () => {
+    if (!auth.currentUser) return;
+    await syncUserAndCloudData(auth.currentUser, previousUidRef.current);
+  }, [syncUserAndCloudData]);
 
   const signInWithEmail = useCallback(async (email: string, password: string) => {
     await signInWithEmailAndPassword(auth, email.trim(), password);
@@ -606,7 +735,9 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     await signOutUser();
-  }, []);
+    previousUidRef.current = null;
+    clearPrivateSessionState();
+  }, [clearPrivateSessionState]);
 
   const isProfileComplete = evaluateProfileCompletion(userProfile);
 
@@ -615,99 +746,78 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       if (!user) {
         throw new Error('Authentication required before saving an engineer profile.');
       }
-      const normalizedUsername = input.username
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9_]/g, '_');
 
-      if (!/^[a-z0-9_]{3,32}$/.test(normalizedUsername)) {
-        throw new Error('Username must be 3–32 characters using lowercase letters, numbers, or underscores.');
-      }
-      if (input.displayName.trim().length < 2) {
-        throw new Error('Display name must be at least 2 characters.');
-      }
-      const cleanSkills = input.skills
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .slice(0, 15);
-      if (cleanSkills.length === 0) {
-        throw new Error('Add at least one engineering skill to complete your profile.');
-      }
-
-      const nowIso = new Date().toISOString();
-      const completed = true;
-      const nextProfile: UserProfileRecord = {
-        uid: user.uid,
-        username: normalizedUsername,
-        displayName: input.displayName.trim().slice(0, 120),
-        photoURL: (input.photoURL || user.photoURL || '').slice(0, 512),
-        bio: input.bio.trim().slice(0, 600),
-        location: input.location.trim().slice(0, 120),
-        skills: cleanSkills,
-        engineeringInterests: input.engineeringInterests
-          .map((s) => s.trim())
-          .filter(Boolean)
-          .slice(0, 15),
-        website: input.website.trim().slice(0, 240),
-        githubUrl: input.githubUrl.trim().slice(0, 240),
-        linkedinUrl: input.linkedinUrl.trim().slice(0, 240),
-        isPublic: input.isPublic,
-        showSavedProjects: input.showSavedProjects,
-        profileCompleted: completed,
-        joinedAt: userProfile?.joinedAt ?? nowIso,
-        updatedAt: nowIso,
-      };
-
-      setUserProfile(nextProfile);
-      localStorage.setItem(LOCAL_PROFILE_KEY, JSON.stringify(nextProfile));
+      const { record, publicDocFields } = normalizeAndValidateProfileInput(
+        user.uid,
+        input,
+        user.photoURL,
+        userProfile?.joinedAt,
+      );
 
       if (user.emailVerified) {
         const pubRef = doc(db, 'publicProfiles', user.uid);
-        const existingPub = await getDocFromServer(pubRef).catch(() => null);
+        const existingPub = await getDoc(pubRef);
+        if (existingPub.exists()) {
+          await updateDoc(pubRef, {
+            ...publicDocFields,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(pubRef, {
+            ...publicDocFields,
+            joinedAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
 
-        const pubPayload = {
-          uid: user.uid,
-          username: nextProfile.username,
-          displayName: nextProfile.displayName,
-          photoURL: nextProfile.photoURL,
-          bio: nextProfile.bio,
-          location: nextProfile.location,
-          skills: nextProfile.skills,
-          engineeringInterests: nextProfile.engineeringInterests,
-          website: nextProfile.website,
-          githubUrl: nextProfile.githubUrl,
-          linkedinUrl: nextProfile.linkedinUrl,
-          isPublic: nextProfile.isPublic,
-          profileCompleted: true,
-          joinedAt: existingPub?.exists() ? existingPub.data().joinedAt : serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        await setDoc(pubRef, pubPayload);
-
-        // Sync private flags to /users/{uid}
+        // Ensure /users/{uid} exists or is updated safely without overwriting immutable role/createdAt
         const privRef = doc(db, 'users', user.uid);
-        const existingPriv = await getDocFromServer(privRef).catch(() => null);
-        if (existingPriv?.exists()) {
+        const existingPriv = await getDoc(privRef);
+        if (existingPriv.exists()) {
           await updateDoc(privRef, {
-            displayName: nextProfile.displayName,
-            username: nextProfile.username,
-            photoURL: nextProfile.photoURL,
+            displayName: record.displayName,
+            username: record.username,
+            photoURL: record.photoURL,
             profileCompleted: true,
-            isProfilePublic: nextProfile.isPublic,
-            showSavedProjects: nextProfile.showSavedProjects,
+            isProfilePublic: record.isPublic,
+            showSavedProjects: record.showSavedProjects,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          const initialPriv = buildUserProfileDocPayload(
+            {
+              uid: user.uid,
+              email: user.email,
+              displayName: record.displayName,
+              photoURL: record.photoURL,
+              emailVerified: user.emailVerified,
+            },
+            themeRef.current,
+          );
+          await setDoc(privRef, {
+            ...initialPriv,
+            username: record.username,
+            profileCompleted: true,
+            isProfilePublic: record.isPublic,
+            showSavedProjects: record.showSavedProjects,
+            createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
         }
       }
 
-      return nextProfile;
+      // Only commit React state & local cache after Firestore succeeds (or in local draft mode)
+      setUserProfile(record);
+      localStorage.setItem(LOCAL_PROFILE_KEY, JSON.stringify(record));
+
+      return record;
     },
     [user, userProfile?.joinedAt],
   );
 
   const fetchPublicProfile = useCallback(async (uid: string): Promise<UserProfileRecord | null> => {
     try {
-      const snap = await getDocFromServer(doc(db, 'publicProfiles', uid));
+      const snap = await getDoc(doc(db, 'publicProfiles', uid));
       if (!snap.exists()) return null;
       const d = snap.data();
       return {
@@ -725,8 +835,8 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         isPublic: Boolean(d.isPublic),
         showSavedProjects: false,
         profileCompleted: Boolean(d.profileCompleted),
-        joinedAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        joinedAt: extractIsoTimestamp(d.joinedAt),
+        updatedAt: extractIsoTimestamp(d.updatedAt),
       };
     } catch {
       return null;
@@ -738,41 +848,42 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setSaveStatus('saving');
       setSaveError(null);
       const nowIso = new Date().toISOString();
+      const targetId = user
+        ? resolveUserProjectDocId(proj.id, user.uid, STARTER_PROJECT_IDS)
+        : proj.id;
+
       const record: EngineeringProjectRecord = {
         ...proj,
+        id: targetId,
         updatedAt: nowIso,
         storageSource: user ? 'cloud' : 'local',
       };
 
       setProjects((prev) => {
-        const next = [record, ...prev.filter((p) => p.id !== proj.id)];
+        const next = [record, ...prev.filter((p) => p.id !== targetId && p.id !== proj.id)];
         localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(next));
         return next;
       });
+      if (targetId !== proj.id) {
+        setActiveProjectId((curr) => (curr === proj.id ? targetId : curr));
+      }
 
       if (user && user.emailVerified) {
         try {
-          const existingSnap = await getDocFromServer(doc(db, 'projects', proj.id));
+          const docRef = doc(db, 'projects', targetId);
+          const existingSnap = await getDoc(docRef);
           if (existingSnap.exists()) {
-            await setDoc(
-              doc(db, 'projects', proj.id),
-              {
-                id: proj.id,
-                ownerId: user.uid,
-                name: proj.name.slice(0, 120),
-                moduleType: proj.moduleType,
-                description: proj.description.slice(0, 1000),
-                isPublic: false,
-                payload: proj.payload,
-                version: proj.version,
-                createdAt: existingSnap.data().createdAt,
-                updatedAt: serverTimestamp(),
-              },
-              { merge: false },
-            );
+            await updateDoc(docRef, {
+              name: proj.name.slice(0, 120),
+              description: proj.description.slice(0, 1000),
+              isPublic: false,
+              payload: proj.payload,
+              version: proj.version,
+              updatedAt: serverTimestamp(),
+            });
           } else {
-            await setDoc(doc(db, 'projects', proj.id), {
-              id: proj.id,
+            await setDoc(docRef, {
+              id: targetId,
               ownerId: user.uid,
               name: proj.name.slice(0, 120),
               moduleType: proj.moduleType,
@@ -798,14 +909,17 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const deleteProject = useCallback(
     async (id: string) => {
+      const targetId = user
+        ? resolveUserProjectDocId(id, user.uid, STARTER_PROJECT_IDS)
+        : id;
       setProjects((prev) => {
-        const next = prev.filter((p) => p.id !== id);
+        const next = prev.filter((p) => p.id !== id && p.id !== targetId);
         localStorage.setItem(LOCAL_PROJECTS_KEY, JSON.stringify(next));
         return next;
       });
       if (user && user.emailVerified) {
         try {
-          await deleteDoc(doc(db, 'projects', id));
+          await deleteDoc(doc(db, 'projects', targetId));
         } catch {
           // Local deletion already applied
         }
@@ -816,12 +930,15 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const saveProjectVersion = useCallback(
     async (projectId: string, note: string, payload: Record<string, unknown>) => {
-      const existingList = projectVersions[projectId] ?? [];
+      const targetProjectId = user
+        ? resolveUserProjectDocId(projectId, user.uid, STARTER_PROJECT_IDS)
+        : projectId;
+      const existingList = projectVersions[targetProjectId] ?? projectVersions[projectId] ?? [];
       const nextVersionNum = (existingList[0]?.version ?? 0) + 1;
       const versionId = `ver-${nextVersionNum}-${Date.now()}`;
       const record: ProjectVersionRecord = {
         id: versionId,
-        projectId,
+        projectId: targetProjectId,
         version: nextVersionNum,
         note: note.trim().slice(0, 240) || `Snapshot v${nextVersionNum}`,
         payload,
@@ -831,7 +948,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
       setProjectVersions((prev) => {
         const nextMap = {
           ...prev,
-          [projectId]: [record, ...(prev[projectId] ?? [])].slice(0, 25),
+          [targetProjectId]: [record, ...(prev[targetProjectId] ?? [])].slice(0, 25),
         };
         localStorage.setItem(LOCAL_VERSIONS_KEY, JSON.stringify(nextMap));
         return nextMap;
@@ -839,12 +956,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
       if (user && user.emailVerified) {
         try {
-          const projRef = doc(db, 'projects', projectId);
-          const projSnap = await getDocFromServer(projRef);
+          const projRef = doc(db, 'projects', targetProjectId);
+          const projSnap = await getDoc(projRef);
           if (projSnap.exists()) {
-            await setDoc(doc(db, 'projects', projectId, 'versions', versionId), {
+            await setDoc(doc(db, 'projects', targetProjectId, 'versions', versionId), {
               id: versionId,
-              projectId,
+              projectId: targetProjectId,
               ownerId: user.uid,
               version: nextVersionNum,
               note: record.note,
@@ -864,10 +981,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
 
   const listProjectVersions = useCallback(
     async (projectId: string): Promise<ProjectVersionRecord[]> => {
+      const targetProjectId = user
+        ? resolveUserProjectDocId(projectId, user.uid, STARTER_PROJECT_IDS)
+        : projectId;
       if (user && user.emailVerified) {
         try {
           const q = query(
-            collection(db, 'projects', projectId, 'versions'),
+            collection(db, 'projects', targetProjectId, 'versions'),
             where('ownerId', '==', user.uid),
             limit(25),
           );
@@ -882,12 +1002,12 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
                   version: Number(data.version || 1),
                   note: String(data.note || ''),
                   payload: (data.payload as Record<string, unknown>) || {},
-                  createdAt: new Date().toISOString(),
+                  createdAt: extractIsoTimestamp(data.createdAt),
                 };
               })
               .sort((a, b) => b.version - a.version);
             setProjectVersions((prev) => {
-              const nextMap = { ...prev, [projectId]: list };
+              const nextMap = { ...prev, [targetProjectId]: list };
               localStorage.setItem(LOCAL_VERSIONS_KEY, JSON.stringify(nextMap));
               return nextMap;
             });
@@ -897,7 +1017,7 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
           // Fallback to local versions
         }
       }
-      return projectVersions[projectId] ?? [];
+      return projectVersions[targetProjectId] ?? projectVersions[projectId] ?? [];
     },
     [projectVersions, user],
   );
@@ -1417,7 +1537,13 @@ export function WorkspaceProvider({ children }: { children: React.ReactNode }) {
         user,
         authReady,
         firestoreConnected,
+        accountSyncStatus,
+        accountSyncMessage,
+        domainAuthDiagnostic,
         signIn,
+        signInWithRedirectFallback,
+        refreshAuthSession,
+        resyncAccountData,
         signInWithEmail,
         registerWithEmail,
         resendVerificationEmail,

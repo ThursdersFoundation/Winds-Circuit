@@ -48,6 +48,7 @@ export function ProfileView() {
   } = useWorkspace();
 
   const [tab, setTab] = useState<ProfileTab>(isProfileComplete ? 'overview' : 'edit');
+  const [userChoseTab, setUserChoseTab] = useState(false);
   const [username, setUsername] = useState(userProfile?.username ?? '');
   const [displayName, setDisplayName] = useState(
     userProfile?.displayName ?? user?.displayName ?? '',
@@ -69,6 +70,12 @@ export function ProfileView() {
   );
   const [saving, setSaving] = useState(false);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+
+  useEffect(() => {
+    if (isProfileComplete && !userChoseTab) {
+      setTab('overview');
+    }
+  }, [isProfileComplete, userChoseTab]);
 
   useEffect(() => {
     if (userProfile) {
@@ -230,7 +237,10 @@ export function ProfileView() {
           </button>
           <button
             type="button"
-            onClick={() => setTab('edit')}
+            onClick={() => {
+              setUserChoseTab(true);
+              setTab('edit');
+            }}
             className="px-4 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             Edit Profile
@@ -244,7 +254,10 @@ export function ProfileView() {
           <button
             key={t.id}
             type="button"
-            onClick={() => setTab(t.id)}
+            onClick={() => {
+              setUserChoseTab(true);
+              setTab(t.id);
+            }}
             className={`px-3 py-1.5 text-xs font-medium rounded-lg transition-colors ${
               tab === t.id
                 ? 'bg-blue-600 text-white'

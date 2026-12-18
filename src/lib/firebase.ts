@@ -3,16 +3,24 @@ import {
   getAuth,
   GoogleAuthProvider,
   signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  setPersistence,
+  browserLocalPersistence,
+  browserSessionPersistence,
+  inMemoryPersistence,
   signOut,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   sendEmailVerification,
   sendPasswordResetEmail,
   updateProfile,
+  type UserCredential,
 } from 'firebase/auth';
 import {
   getFirestore,
   doc,
+  getDoc,
   getDocFromServer,
   collection,
   query,
@@ -31,6 +39,28 @@ const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.addScope('email');
+googleProvider.addScope('profile');
+googleProvider.setCustomParameters({ prompt: 'select_account' });
+
+let persistenceReadyPromise: Promise<void> | null = null;
+
+export function ensureAuthPersistence(): Promise<void> {
+  if (!persistenceReadyPromise) {
+    persistenceReadyPromise = (async () => {
+      try {
+        await setPersistence(auth, browserLocalPersistence);
+      } catch {
+        try {
+          await setPersistence(auth, browserSessionPersistence);
+        } catch {
+          await setPersistence(auth, inMemoryPersistence).catch(() => undefined);
+        }
+      }
+    })();
+  }
+  return persistenceReadyPromise;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -93,7 +123,50 @@ export async function testFirestoreConnection(): Promise<boolean> {
   }
 }
 
-export const signInWithGoogle = () => signInWithPopup(auth, googleProvider);
+export async function fetchAuthDomainDiagnostic(hostname: string): Promise<{
+  checked: boolean;
+  authorized: boolean;
+  authorizedDomains: string[];
+}> {
+  try {
+    const resp = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/projects?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+    );
+    if (!resp.ok) {
+      return { checked: false, authorized: true, authorizedDomains: [] };
+    }
+    const data = (await resp.json()) as { authorizedDomains?: unknown };
+    const domains = Array.isArray(data.authorizedDomains)
+      ? data.authorizedDomains.map(String)
+      : [];
+    const normalized = hostname.trim().toLowerCase();
+    const isAuthorized = domains.some((d) => d.toLowerCase() === normalized);
+    return { checked: true, authorized: isAuthorized, authorizedDomains: domains };
+  } catch {
+    return { checked: false, authorized: true, authorizedDomains: [] };
+  }
+}
+
+export async function consumeGoogleRedirectResult(): Promise<UserCredential | null> {
+  try {
+    await ensureAuthPersistence();
+    return await getRedirectResult(auth);
+  } catch (error) {
+    console.warn('Redirect sign-in notice:', error);
+    return null;
+  }
+}
+
+export async function signInWithGoogle(): Promise<UserCredential> {
+  await ensureAuthPersistence();
+  return signInWithPopup(auth, googleProvider);
+}
+
+export async function signInWithGoogleRedirect(): Promise<void> {
+  await ensureAuthPersistence();
+  await signInWithRedirect(auth, googleProvider);
+}
+
 export const signOutUser = () => signOut(auth);
 
 export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
@@ -123,6 +196,7 @@ export {
   updateDoc,
   deleteDoc,
   serverTimestamp,
+  getDoc,
   getDocFromServer,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
