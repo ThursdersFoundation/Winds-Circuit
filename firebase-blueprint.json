@@ -1,0 +1,292 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated WindsCircuit engineer private account, preferences, and privacy configuration.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "role": { "type": "string", "enum": ["engineer", "admin"] },
+        "theme": { "type": "string", "enum": ["dark", "light"] },
+        "defaultModule": { "type": "string", "enum": ["dashboard", "universe3d", "pcb", "iot", "arduino", "plc", "circuit"] },
+        "autoSaveIntervalSec": { "type": "number" },
+        "profileCompleted": { "type": "boolean" },
+        "isProfilePublic": { "type": "boolean" },
+        "showSavedProjects": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "theme", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "PII-free public engineer profile for WindsCircuit Community creators.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "username": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "photoURL": { "type": "string", "maxLength": 512 },
+        "bio": { "type": "string", "maxLength": 600 },
+        "location": { "type": "string", "maxLength": 120 },
+        "skills": { "type": "array", "maxLength": 15 },
+        "engineeringInterests": { "type": "array", "maxLength": 15 },
+        "website": { "type": "string", "maxLength": 240 },
+        "githubUrl": { "type": "string", "maxLength": 240 },
+        "linkedinUrl": { "type": "string", "maxLength": 240 },
+        "isPublic": { "type": "boolean" },
+        "profileCompleted": { "type": "boolean" },
+        "joinedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "username", "displayName", "isPublic", "profileCompleted", "joinedAt", "updatedAt"]
+    },
+    "EngineeringProject": {
+      "title": "EngineeringProject",
+      "description": "Persistent simulation workspace document for 3D Universe, PCB, IoT, Arduino, PLC, or Circuit labs.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "moduleType": { "type": "string", "enum": ["universe3d", "pcb", "iot", "arduino", "plc", "circuit"] },
+        "description": { "type": "string", "maxLength": 1000 },
+        "isPublic": { "type": "boolean" },
+        "payload": { "type": "object" },
+        "version": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "name", "moduleType", "isPublic", "payload", "version", "createdAt", "updatedAt"]
+    },
+    "ProjectVersion": {
+      "title": "ProjectVersion",
+      "description": "Immutable snapshot of a project version for history browsing and restore.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "version": { "type": "number" },
+        "note": { "type": "string", "maxLength": 240 },
+        "payload": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "projectId", "ownerId", "version", "payload", "createdAt"]
+    },
+    "PublishedProject": {
+      "title": "PublishedProject",
+      "description": "Community-published electronics engineering project with verified creator profile.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "sourceProjectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUsername": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "authorDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "authorPhotoUrl": { "type": "string", "maxLength": 512 },
+        "title": { "type": "string", "minLength": 3, "maxLength": 120 },
+        "summary": { "type": "string", "minLength": 10, "maxLength": 600 },
+        "instructions": { "type": "string", "maxLength": 8000 },
+        "category": { "type": "string", "enum": ["PCB Design", "Arduino", "ESP32", "IoT", "PLC Automation", "Electrical Engineering", "Robotics", "Embedded Systems", "Sensors", "Power Electronics", "Circuit Design"] },
+        "difficulty": { "type": "string", "enum": ["Beginner", "Intermediate", "Advanced"] },
+        "visibility": { "type": "string", "enum": ["public", "unlisted", "private"] },
+        "tags": { "type": "array", "maxLength": 10 },
+        "moduleType": { "type": "string", "enum": ["universe3d", "pcb", "iot", "arduino", "plc", "circuit"] },
+        "payload": { "type": "object" },
+        "likesCount": { "type": "number" },
+        "bookmarksCount": { "type": "number" },
+        "commentsCount": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "authorUsername", "authorDisplayName", "title", "summary", "category", "difficulty", "visibility", "moduleType", "payload", "likesCount", "bookmarksCount", "commentsCount", "createdAt", "updatedAt"]
+    },
+    "ProjectComment": {
+      "title": "ProjectComment",
+      "description": "Engineering discussion comment on a published community project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "authorUsername": { "type": "string", "minLength": 3, "maxLength": 32, "pattern": "^[a-z0-9_]+$" },
+        "authorDisplayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "projectId", "authorUid", "authorUsername", "authorDisplayName", "body", "createdAt"]
+    },
+    "ProjectLike": {
+      "title": "ProjectLike",
+      "description": "Per-user like marker on a published community project.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "projectId", "createdAt"]
+    },
+    "UserBookmark": {
+      "title": "UserBookmark",
+      "description": "User saved/bookmarked community project pointer.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "projectId", "createdAt"]
+    },
+    "CreatorFollow": {
+      "title": "CreatorFollow",
+      "description": "Follower relationship between two WindsCircuit creators.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "followerUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "targetUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "followerUid", "targetUid", "createdAt"]
+    },
+    "ContentReport": {
+      "title": "ContentReport",
+      "description": "Moderation report filed by a community member against a published project.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reporterUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "reason": { "type": "string", "enum": ["unsafe_wiring", "spam", "misleading", "harassment", "copyright"] },
+        "details": { "type": "string", "maxLength": 600 },
+        "status": { "type": "string", "enum": ["open", "reviewed", "resolved"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "reporterUid", "projectId", "reason", "status", "createdAt"]
+    },
+    "SimulationRun": {
+      "title": "SimulationRun",
+      "description": "Recorded simulation execution history entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "projectName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "moduleType": { "type": "string", "enum": ["universe3d", "pcb", "iot", "arduino", "plc", "circuit"] },
+        "status": { "type": "string", "enum": ["passed", "warning", "failed"] },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "durationMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "projectId", "projectName", "moduleType", "status", "summary", "durationMs", "createdAt"]
+    },
+    "ErrorLogEntry": {
+      "title": "ErrorLogEntry",
+      "description": "Structured platform and simulation error monitoring log.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category": {
+          "type": "string",
+          "enum": [
+            "Frontend",
+            "Backend",
+            "Database",
+            "API",
+            "Authentication",
+            "PCB Simulation",
+            "Arduino Simulation",
+            "PLC Simulation",
+            "IoT Communication",
+            "Electrical Simulation"
+          ]
+        },
+        "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] },
+        "module": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "affectedFile": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "investigating", "resolved"] },
+        "notified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerId", "category", "severity", "module", "message", "status", "notified", "createdAt", "updatedAt"]
+    },
+    "NotificationPreference": {
+      "title": "NotificationPreference",
+      "description": "Non-secret administrator phone alert destination preference.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "channel": { "type": "string", "enum": ["telegram", "whatsapp", "sms"] },
+        "destination": { "type": "string", "maxLength": 120 },
+        "minSeverity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] },
+        "enabled": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "channel", "destination", "minSeverity", "enabled", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account, PII email, and editor preferences keyed by Firebase Auth UID."
+    },
+    "/publicProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "PII-free public engineer profile for WindsCircuit Community creators."
+    },
+    "/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/EngineeringProject" },
+      "description": "User-owned simulation workspaces across 3D Universe, PCB, IoT, Arduino, PLC, and Circuit modules."
+    },
+    "/projects/{projectId}/versions/{versionId}": {
+      "schema": { "$ref": "#/entities/ProjectVersion" },
+      "description": "Version history snapshots nested under each engineering project."
+    },
+    "/publishedProjects/{projectId}": {
+      "schema": { "$ref": "#/entities/PublishedProject" },
+      "description": "Community-published electronics projects gated behind completed user profiles."
+    },
+    "/publishedProjects/{projectId}/comments/{commentId}": {
+      "schema": { "$ref": "#/entities/ProjectComment" },
+      "description": "Discussion comments on published community projects."
+    },
+    "/publishedProjects/{projectId}/likes/{userId}": {
+      "schema": { "$ref": "#/entities/ProjectLike" },
+      "description": "Authenticated user likes keyed by UID under each published project."
+    },
+    "/users/{userId}/bookmarks/{projectId}": {
+      "schema": { "$ref": "#/entities/UserBookmark" },
+      "description": "Owner-private bookmarked community project references."
+    },
+    "/follows/{followId}": {
+      "schema": { "$ref": "#/entities/CreatorFollow" },
+      "description": "Creator follow graph edges."
+    },
+    "/reports/{reportId}": {
+      "schema": { "$ref": "#/entities/ContentReport" },
+      "description": "Community moderation reports."
+    },
+    "/simulations/{runId}": {
+      "schema": { "$ref": "#/entities/SimulationRun" },
+      "description": "User-owned simulation execution records."
+    },
+    "/errorLogs/{errorId}": {
+      "schema": { "$ref": "#/entities/ErrorLogEntry" },
+      "description": "User and system error monitoring logs."
+    },
+    "/notificationSettings/{userId}": {
+      "schema": { "$ref": "#/entities/NotificationPreference" },
+      "description": "Non-secret notification channel preferences keyed by Firebase Auth UID."
+    }
+  }
+}

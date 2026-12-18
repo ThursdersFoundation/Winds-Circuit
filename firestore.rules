@@ -1,0 +1,593 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // 2. Hardened helper primitives
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function incoming() {
+      return request.resource.data;
+    }
+    function existing() {
+      return resource.data;
+    }
+    function isSignedIn() {
+      return request.auth != null;
+    }
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+    function isAdmin() {
+      return isVerified() && (
+        request.auth.token.email == 'thursdersfoundation@gmail.com' ||
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+    function hasCompletedProfile(uid) {
+      return exists(/databases/$(database)/documents/publicProfiles/$(uid))
+        && get(/databases/$(database)/documents/publicProfiles/$(uid)).data.profileCompleted == true;
+    }
+    function isDeltaOneOrZero(nextVal, prevVal) {
+      return nextVal == prevVal || nextVal == prevVal + 1 || nextVal == prevVal - 1;
+    }
+
+    // 3. Entity Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'theme', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'username', 'photoURL', 'role', 'theme',
+          'defaultModule', 'autoSaveIntervalSec', 'profileCompleted', 'isProfilePublic',
+          'showSavedProjects', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('username' in data) || (data.username is string && data.username.size() >= 3 && data.username.size() <= 32 && data.username.matches('^[a-z0-9_]+$')))
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && data.role in ['engineer', 'admin']
+        && data.theme in ['dark', 'light']
+        && (!('defaultModule' in data) || data.defaultModule in ['dashboard', 'universe3d', 'pcb', 'iot', 'arduino', 'plc', 'circuit'])
+        && (!('autoSaveIntervalSec' in data) || (data.autoSaveIntervalSec is number && data.autoSaveIntervalSec >= 5 && data.autoSaveIntervalSec <= 300))
+        && (!('profileCompleted' in data) || data.profileCompleted is bool)
+        && (!('isProfilePublic' in data) || data.isProfilePublic is bool)
+        && (!('showSavedProjects' in data) || data.showSavedProjects is bool)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidPublicProfile(data) {
+      return data.keys().hasAll(['uid', 'username', 'displayName', 'isPublic', 'profileCompleted', 'joinedAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'username', 'displayName', 'photoURL', 'bio', 'location',
+          'skills', 'engineeringInterests', 'website', 'githubUrl', 'linkedinUrl',
+          'isPublic', 'profileCompleted', 'joinedAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.username is string && data.username.size() >= 3 && data.username.size() <= 32 && data.username.matches('^[a-z0-9_]+$')
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && (!('photoURL' in data) || (data.photoURL is string && data.photoURL.size() <= 512))
+        && (!('bio' in data) || (data.bio is string && data.bio.size() <= 600))
+        && (!('location' in data) || (data.location is string && data.location.size() <= 120))
+        && (!('skills' in data) || (data.skills is list && data.skills.size() <= 15 && (data.skills.size() == 0 || data.skills[0] is string)))
+        && (!('engineeringInterests' in data) || (data.engineeringInterests is list && data.engineeringInterests.size() <= 15 && (data.engineeringInterests.size() == 0 || data.engineeringInterests[0] is string)))
+        && (!('website' in data) || (data.website is string && data.website.size() <= 240))
+        && (!('githubUrl' in data) || (data.githubUrl is string && data.githubUrl.size() <= 240))
+        && (!('linkedinUrl' in data) || (data.linkedinUrl is string && data.linkedinUrl.size() <= 240))
+        && data.isPublic is bool
+        && data.profileCompleted is bool
+        && data.joinedAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'name', 'moduleType', 'isPublic', 'payload', 'version', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'name', 'moduleType', 'description', 'isPublic', 'payload', 'version', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.moduleType in ['universe3d', 'pcb', 'iot', 'arduino', 'plc', 'circuit']
+        && (!('description' in data) || (data.description is string && data.description.size() <= 1000))
+        && data.isPublic is bool
+        && data.payload is map
+        && data.version is number && data.version >= 1
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectVersion(data) {
+      return data.keys().hasAll(['id', 'projectId', 'ownerId', 'version', 'payload', 'createdAt'])
+        && data.keys().hasOnly(['id', 'projectId', 'ownerId', 'version', 'note', 'payload', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.projectId)
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.version is number && data.version >= 1
+        && (!('note' in data) || (data.note is string && data.note.size() <= 240))
+        && data.payload is map
+        && data.createdAt is timestamp;
+    }
+
+    function isValidPublishedProject(data) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'authorUsername', 'authorDisplayName', 'title', 'summary',
+          'category', 'difficulty', 'visibility', 'moduleType', 'payload',
+          'likesCount', 'bookmarksCount', 'commentsCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'sourceProjectId', 'ownerId', 'authorUsername', 'authorDisplayName', 'authorPhotoUrl',
+          'title', 'summary', 'instructions', 'category', 'difficulty', 'visibility',
+          'tags', 'moduleType', 'payload', 'likesCount', 'bookmarksCount', 'commentsCount',
+          'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && (!('sourceProjectId' in data) || isValidId(data.sourceProjectId))
+        && isValidId(data.ownerId)
+        && data.authorUsername is string && data.authorUsername.size() >= 3 && data.authorUsername.size() <= 32 && data.authorUsername.matches('^[a-z0-9_]+$')
+        && data.authorDisplayName is string && data.authorDisplayName.size() >= 1 && data.authorDisplayName.size() <= 120
+        && (!('authorPhotoUrl' in data) || (data.authorPhotoUrl is string && data.authorPhotoUrl.size() <= 512))
+        && data.title is string && data.title.size() >= 3 && data.title.size() <= 120
+        && data.summary is string && data.summary.size() >= 10 && data.summary.size() <= 600
+        && (!('instructions' in data) || (data.instructions is string && data.instructions.size() <= 8000))
+        && data.category in [
+          'PCB Design', 'Arduino', 'ESP32', 'IoT', 'PLC Automation',
+          'Electrical Engineering', 'Robotics', 'Embedded Systems',
+          'Sensors', 'Power Electronics', 'Circuit Design'
+        ]
+        && data.difficulty in ['Beginner', 'Intermediate', 'Advanced']
+        && data.visibility in ['public', 'unlisted', 'private']
+        && (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 && (data.tags.size() == 0 || data.tags[0] is string)))
+        && data.moduleType in ['universe3d', 'pcb', 'iot', 'arduino', 'plc', 'circuit']
+        && data.payload is map
+        && data.likesCount is number && data.likesCount >= 0
+        && data.bookmarksCount is number && data.bookmarksCount >= 0
+        && data.commentsCount is number && data.commentsCount >= 0
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidComment(data) {
+      return data.keys().hasAll(['id', 'projectId', 'authorUid', 'authorUsername', 'authorDisplayName', 'body', 'createdAt'])
+        && data.keys().hasOnly(['id', 'projectId', 'authorUid', 'authorUsername', 'authorDisplayName', 'body', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.projectId)
+        && isValidId(data.authorUid)
+        && data.authorUid == request.auth.uid
+        && data.authorUsername is string && data.authorUsername.size() >= 3 && data.authorUsername.size() <= 32 && data.authorUsername.matches('^[a-z0-9_]+$')
+        && data.authorDisplayName is string && data.authorDisplayName.size() >= 1 && data.authorDisplayName.size() <= 120
+        && data.body is string && data.body.size() >= 1 && data.body.size() <= 1000
+        && data.createdAt is timestamp;
+    }
+
+    function isValidLike(data) {
+      return data.keys().hasAll(['uid', 'projectId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'projectId', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidId(data.projectId)
+        && data.uid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidBookmark(data) {
+      return data.keys().hasAll(['uid', 'projectId', 'createdAt'])
+        && data.keys().hasOnly(['uid', 'projectId', 'createdAt'])
+        && isValidId(data.uid)
+        && isValidId(data.projectId)
+        && data.uid == request.auth.uid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidFollow(data) {
+      return data.keys().hasAll(['id', 'followerUid', 'targetUid', 'createdAt'])
+        && data.keys().hasOnly(['id', 'followerUid', 'targetUid', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.followerUid)
+        && isValidId(data.targetUid)
+        && data.followerUid == request.auth.uid
+        && data.followerUid != data.targetUid
+        && data.createdAt is timestamp;
+    }
+
+    function isValidReport(data) {
+      return data.keys().hasAll(['id', 'reporterUid', 'projectId', 'reason', 'status', 'createdAt'])
+        && data.keys().hasOnly(['id', 'reporterUid', 'projectId', 'reason', 'details', 'status', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.reporterUid)
+        && isValidId(data.projectId)
+        && data.reporterUid == request.auth.uid
+        && data.reason in ['unsafe_wiring', 'spam', 'misleading', 'harassment', 'copyright']
+        && (!('details' in data) || (data.details is string && data.details.size() <= 600))
+        && data.status in ['open', 'reviewed', 'resolved']
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSimulationRun(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'projectId', 'projectName', 'moduleType', 'status', 'summary', 'durationMs', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'projectId', 'projectName', 'moduleType', 'status', 'summary', 'durationMs', 'createdAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && isValidId(data.projectId)
+        && data.projectName is string && data.projectName.size() >= 1 && data.projectName.size() <= 120
+        && data.moduleType in ['universe3d', 'pcb', 'iot', 'arduino', 'plc', 'circuit']
+        && data.status in ['passed', 'warning', 'failed']
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 500
+        && data.durationMs is number && data.durationMs >= 0
+        && data.createdAt is timestamp;
+    }
+
+    function isValidErrorLog(data) {
+      return data.keys().hasAll(['id', 'ownerId', 'category', 'severity', 'module', 'message', 'status', 'notified', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'category', 'severity', 'module', 'affectedFile', 'message', 'status', 'notified', 'createdAt', 'updatedAt'])
+        && isValidId(data.id)
+        && isValidId(data.ownerId)
+        && data.category in [
+          'Frontend', 'Backend', 'Database', 'API', 'Authentication',
+          'PCB Simulation', 'Arduino Simulation', 'PLC Simulation',
+          'IoT Communication', 'Electrical Simulation'
+        ]
+        && data.severity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']
+        && data.module is string && data.module.size() >= 1 && data.module.size() <= 80
+        && (!('affectedFile' in data) || (data.affectedFile is string && data.affectedFile.size() <= 160))
+        && data.message is string && data.message.size() >= 1 && data.message.size() <= 500
+        && data.status in ['open', 'investigating', 'resolved']
+        && data.notified is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidNotificationPref(data) {
+      return data.keys().hasAll(['ownerId', 'channel', 'destination', 'minSeverity', 'enabled', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'channel', 'destination', 'minSeverity', 'enabled', 'updatedAt'])
+        && isValidId(data.ownerId)
+        && data.channel in ['telegram', 'whatsapp', 'sms']
+        && data.destination is string && data.destination.size() <= 120
+        && data.minSeverity in ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW']
+        && data.enabled is bool
+        && data.updatedAt is timestamp;
+    }
+
+    // 4. Connection check document
+    match /test/connection {
+      allow get: if true;
+    }
+
+    // 5. Admin registry
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+    }
+
+    // 6. Users collection (PII strictly restricted to owner or admin)
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().role == 'engineer'
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().role == existing().role
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'username', 'photoURL', 'theme', 'defaultModule',
+              'autoSaveIntervalSec', 'profileCompleted', 'isProfilePublic',
+              'showSavedProjects', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+
+      // Private user bookmarks subcollection
+      match /bookmarks/{projectId} {
+        allow get: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(userId) && isSignedIn() && (request.auth.uid == userId || isAdmin()) && resource.data.uid == userId;
+        allow create: if isValidId(userId)
+          && isValidId(projectId)
+          && isVerified()
+          && isOwner(userId)
+          && isValidBookmark(incoming())
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/publishedProjects/$(projectId));
+        allow delete: if isValidId(userId) && isValidId(projectId) && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // 7. Public Engineer Profiles (PII-free)
+    match /publicProfiles/{userId} {
+      allow get: if isValidId(userId) && (
+        existing().isPublic == true ||
+        isOwner(userId) ||
+        isAdmin()
+      );
+      allow list: if resource.data.isPublic == true || (isSignedIn() && resource.data.uid == request.auth.uid) || isAdmin();
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidPublicProfile(incoming())
+        && incoming().joinedAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidPublicProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().joinedAt == existing().joinedAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'username', 'displayName', 'photoURL', 'bio', 'location',
+              'skills', 'engineeringInterests', 'website', 'githubUrl', 'linkedinUrl',
+              'isPublic', 'profileCompleted', 'updatedAt'
+            ])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+
+    // 8. Projects collection & nested Version History
+    match /projects/{projectId} {
+      allow get: if isValidId(projectId) && (
+        (isSignedIn() && existing().ownerId == request.auth.uid) ||
+        existing().isPublic == true ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(projectId)
+        && isVerified()
+        && isValidProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(projectId)
+        && isVerified()
+        && isValidProject(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'isPublic', 'payload', 'version', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(projectId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      match /versions/{versionId} {
+        allow get: if isValidId(projectId) && isValidId(versionId) && isSignedIn()
+          && (get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid || isAdmin());
+        allow list: if isValidId(projectId) && isSignedIn()
+          && (resource.data.ownerId == request.auth.uid || isAdmin());
+        allow create: if isValidId(projectId) && isValidId(versionId)
+          && isVerified()
+          && isValidProjectVersion(incoming())
+          && incoming().id == versionId
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && get(/databases/$(database)/documents/projects/$(projectId)).data.ownerId == request.auth.uid;
+        allow delete: if isValidId(projectId) && isValidId(versionId) && isVerified()
+          && (existing().ownerId == request.auth.uid || isAdmin());
+      }
+    }
+
+    // 9. WindsCircuit Community Published Projects (Profile Completion Gate Enforced)
+    match /publishedProjects/{projectId} {
+      allow get: if isValidId(projectId) && (
+        existing().visibility == 'public' ||
+        existing().visibility == 'unlisted' ||
+        (isSignedIn() && existing().ownerId == request.auth.uid) ||
+        isAdmin()
+      );
+      allow list: if resource.data.visibility == 'public'
+        || (isSignedIn() && resource.data.ownerId == request.auth.uid)
+        || isAdmin();
+      allow create: if isValidId(projectId)
+        && isVerified()
+        && isValidPublishedProject(incoming())
+        && incoming().id == projectId
+        && incoming().ownerId == request.auth.uid
+        && incoming().likesCount == 0
+        && incoming().bookmarksCount == 0
+        && incoming().commentsCount == 0
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && hasCompletedProfile(request.auth.uid);
+      allow update: if isValidId(projectId)
+        && isVerified()
+        && isValidPublishedProject(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && hasCompletedProfile(request.auth.uid)
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'authorUsername', 'authorDisplayName', 'authorPhotoUrl',
+              'title', 'summary', 'instructions', 'category', 'difficulty',
+              'visibility', 'tags', 'payload', 'updatedAt'
+            ])
+          ) ||
+          (
+            (existing().visibility == 'public' || existing().visibility == 'unlisted')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'bookmarksCount', 'commentsCount', 'updatedAt'])
+            && isDeltaOneOrZero(incoming().likesCount, existing().likesCount)
+            && isDeltaOneOrZero(incoming().bookmarksCount, existing().bookmarksCount)
+            && isDeltaOneOrZero(incoming().commentsCount, existing().commentsCount)
+          )
+        );
+      allow delete: if isValidId(projectId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+
+      match /comments/{commentId} {
+        allow get: if isValidId(projectId) && isValidId(commentId) && (
+          get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.visibility in ['public', 'unlisted'] ||
+          (isSignedIn() && get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.ownerId == request.auth.uid) ||
+          isAdmin()
+        );
+        allow list: if isValidId(projectId) && (
+          resource.data.projectId == projectId && (
+            get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.visibility in ['public', 'unlisted'] ||
+            (isSignedIn() && get(/databases/$(database)/documents/publishedProjects/$(projectId)).data.ownerId == request.auth.uid) ||
+            isAdmin()
+          )
+        );
+        allow create: if isValidId(projectId) && isValidId(commentId)
+          && isVerified()
+          && isValidComment(incoming())
+          && incoming().id == commentId
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && hasCompletedProfile(request.auth.uid)
+          && exists(/databases/$(database)/documents/publishedProjects/$(projectId));
+        allow delete: if isValidId(projectId) && isValidId(commentId) && isVerified()
+          && (existing().authorUid == request.auth.uid || isAdmin());
+      }
+
+      match /likes/{userId} {
+        allow get: if isValidId(projectId) && isValidId(userId) && (isOwner(userId) || isAdmin());
+        allow list: if isValidId(projectId) && isSignedIn() && (resource.data.uid == request.auth.uid || isAdmin());
+        allow create: if isValidId(projectId) && isValidId(userId)
+          && isVerified()
+          && isOwner(userId)
+          && isValidLike(incoming())
+          && incoming().projectId == projectId
+          && incoming().createdAt == request.time
+          && exists(/databases/$(database)/documents/publishedProjects/$(projectId));
+        allow delete: if isValidId(projectId) && isValidId(userId) && isVerified() && (isOwner(userId) || isAdmin());
+      }
+    }
+
+    // 10. Creator Follows
+    match /follows/{followId} {
+      allow get: if isValidId(followId) && isSignedIn() && (
+        existing().followerUid == request.auth.uid ||
+        existing().targetUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow list: if isSignedIn() && (
+        resource.data.followerUid == request.auth.uid ||
+        resource.data.targetUid == request.auth.uid ||
+        isAdmin()
+      );
+      allow create: if isValidId(followId)
+        && isVerified()
+        && isValidFollow(incoming())
+        && incoming().id == followId
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/publicProfiles/$(incoming().targetUid));
+      allow delete: if isValidId(followId) && isVerified() && (existing().followerUid == request.auth.uid || isAdmin());
+    }
+
+    // 11. Moderation Reports
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && isSignedIn() && (existing().reporterUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.reporterUid == request.auth.uid || isAdmin());
+      allow create: if isValidId(reportId)
+        && isVerified()
+        && isValidReport(incoming())
+        && incoming().id == reportId
+        && incoming().status == 'open'
+        && incoming().createdAt == request.time
+        && exists(/databases/$(database)/documents/publishedProjects/$(incoming().projectId));
+      allow update: if isValidId(reportId)
+        && isAdmin()
+        && isValidReport(incoming())
+        && incoming().id == existing().id
+        && incoming().reporterUid == existing().reporterUid
+        && incoming().createdAt == existing().createdAt;
+      allow delete: if isValidId(reportId) && isAdmin();
+    }
+
+    // 12. Simulations history collection
+    match /simulations/{runId} {
+      allow get: if isValidId(runId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(runId)
+        && isVerified()
+        && isValidSimulationRun(incoming())
+        && incoming().id == runId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time;
+      allow delete: if isValidId(runId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // 13. Error Logs collection
+    match /errorLogs/{errorId} {
+      allow get: if isValidId(errorId) && isSignedIn() && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.ownerId == request.auth.uid || isAdmin());
+      allow create: if isValidId(errorId)
+        && isVerified()
+        && isValidErrorLog(incoming())
+        && incoming().id == errorId
+        && incoming().ownerId == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(errorId)
+        && isVerified()
+        && isValidErrorLog(incoming())
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            existing().ownerId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'notified', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(errorId) && isVerified() && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // 14. Notification Preferences collection
+    match /notificationSettings/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId)
+        && isVerified()
+        && isOwner(userId)
+        && isValidNotificationPref(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerified()
+        && isValidNotificationPref(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().updatedAt == request.time
+        && (
+          isAdmin() ||
+          (
+            isOwner(userId)
+            && incoming().diff(existing()).affectedKeys().hasOnly(['channel', 'destination', 'minSeverity', 'enabled', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(userId) && (isOwner(userId) || isAdmin());
+    }
+  }
+}

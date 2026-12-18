@@ -1,0 +1,6 @@
+{
+  "name": "WindsCircuit",
+  "description": "Advanced electronics and engineering simulation platform integrating PCB design, IoT Studio, Arduino Lab, PLC Ladder Logic, and SPICE-grade circuit analysis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
